@@ -891,18 +891,6 @@
       }
 
       try {
-        const response = await fetch('/api/state', { cache: 'no-store' });
-        if (response.ok) {
-          const fromServer = await response.json();
-          if (fromServer) {
-            return fromServer;
-          }
-        }
-      } catch (e) {
-        // ignore
-      }
-
-      try {
         const fromUrl = getStateFromUrl();
         if (fromUrl) {
           return fromUrl;
@@ -950,9 +938,6 @@
       } catch (e) {
         // ignore
       }
-      } catch (e) {
-        // ignore
-      }
       scheduleWikiCloudSave();
     }
 
@@ -984,6 +969,7 @@
     }
 
     async function saveWikiStateToCloud() {
+      wikiSaveTimer = null;
       if (wikiSaveInProgress || wikiCloudApplying || !wikiCloudReady) {
         wikiSaveQueued = true;
         return;
@@ -1002,7 +988,11 @@
               const img = card.querySelector('img');
               const caption = card.querySelector('.screen-caption');
               if (img && caption) {
+              if (card.dataset.imageKind === 'file' && card.dataset.imageId) {
+                items.push({ kind: 'file', id: card.dataset.imageId, label: caption.textContent });
+              } else {
                 items.push({ kind: 'url', src: img.src, label: caption.textContent });
+              }
               }
             });
             data.screens[key] = items;
@@ -1014,17 +1004,27 @@
           });
           return data;
         };
-        const before = await collectPayload();
-        const localOnly = await loadLocalOnlyWikiState();
-        const payload = { screens: {}, checklists: {} };
-        for (const key of Object.keys(before.screens)) {
+        const payload = await collectPayload();
+        for (const [key, items] of Object.entries(payload.screens)) {
           payload.screens[key] = [];
-        }
-        for (const key of Object.keys(before.checklists)) {
-          payload.checklists[key] = before.checklists[key];
-        }
-        for (const [key, items] of Object.entries((localOnly.screens || {}))) {
-          payload.screens[key] = [];
+          for (const item of items) {
+            if (item.kind === 'file') {
+              const blob = await getImageFromDb(item.id);
+              if (!blob) continue;
+              const publicUrl = await uploadWikiImage(blob);
+              payload.screens[key].push({ kind: 'url', src: publicUrl, label: item.label });
+              const gallery = document.querySelector(`.screen-gallery[data-gallery="${key}"]`);
+              const card = Array.from(gallery?.querySelectorAll('.screen-card') || [])
+                .find(candidate => candidate.dataset.imageId === item.id);
+              if (card) {
+                card.dataset.imageKind = 'url';
+                delete card.dataset.imageId;
+                card.querySelector('img').src = publicUrl;
+              }
+            } else {
+              payload.screens[key].push(item);
+            }
+          }
         }
         const { data, error } = await wikiClient.from('wiki_site_state')
           .upsert({ id: WIKI_STATE_ID, payload }, { onConflict: 'id' })
@@ -1032,6 +1032,10 @@
           .single();
         if (error) throw error;
         wikiLastUpdatedAt = data.updated_at;
+        try {
+          localStorage.setItem('dolaWiki', JSON.stringify(payload));
+          sessionStorage.setItem('dolaWiki', JSON.stringify(payload));
+        } catch (e) { /* local storage may be unavailable */ }
         setWikiSyncStatus('Zmiany synchronizują się z innymi urządzeniami', 'connected');
       } catch (error) {
         console.error('Supabase wiki sync failed:', error);
@@ -1057,8 +1061,9 @@
         try {
           localStorage.setItem('dolaWiki', JSON.stringify(remote.payload));
           sessionStorage.setItem('dolaWiki', JSON.stringify(remote.payload));
-          window.location.reload();
-        } catch (e) {
+          await loadAllState(remote.payload);
+          wikiLastUpdatedAt = remote.updated_at;
+        } finally {
           wikiCloudApplying = false;
         }
       } catch (error) {
@@ -1075,6 +1080,13 @@
       try {
         const remote = await readWikiStateFromCloud();
         if (remote) {
+          wikiCloudApplying = true;
+          try {
+            await loadAllState(remote.payload);
+            await saveState(remote.payload);
+          } finally {
+            wikiCloudApplying = false;
+          }
           wikiLastUpdatedAt = remote.updated_at;
           wikiCloudReady = true;
           setWikiSyncStatus('Dane wspólne są aktualne', 'connected');
@@ -1124,8 +1136,8 @@
       await saveState(data);
     }
 
-    async function loadAllState() {
-      const data = await loadState();
+    async function loadAllState(state) {
+      const data = state || await loadState();
       for (const [key, items] of Object.entries(data.screens || {})) {
         const gallery = document.querySelector(`.screen-gallery[data-gallery="${key}"]`) || document.querySelector(`.tab-panel#${key} .screen-gallery`);
         if (!gallery || !Array.isArray(items)) continue;
@@ -1167,7 +1179,6 @@
     }
 
     async function initPage() {
-      startWikiSync();
       await loadAllState();
 
       document.querySelectorAll('.tab-button').forEach(button => {
@@ -1279,6 +1290,7 @@
           }
         });
       });
+      await startWikiSync();
     }
 
     document.addEventListener('DOMContentLoaded', initPage);
